@@ -20,7 +20,8 @@ from transformers import (
     Qwen3ForCausalLM,
 )
 
-from kvpress.utils import extract_keys_and_values
+from kvpress.llada import is_llada2_model
+from kvpress.utils import extract_keys_and_values, get_attention_modules, get_cache_layer, get_language_model
 
 logger = logging.getLogger(__name__)
 
@@ -131,12 +132,12 @@ class BasePress:
         """
 
         hidden_states = kwargs["hidden_states"]
-        cache = kwargs["past_key_values"]
-        cache_layer = cache.layers[module.layer_idx]
+        cache = kwargs.get("past_key_values", None) or kwargs.get("past_key_value", None)
+        cache_layer = get_cache_layer(cache, module.layer_idx)
         q_len = hidden_states.shape[1]
 
         # Don't compress after pre-filling
-        if kwargs["cache_position"][-1] > q_len:
+        if "cache_position" in kwargs and kwargs["cache_position"][-1] > q_len:
             return output
 
         keys, values = extract_keys_and_values(cache, module.layer_idx)
@@ -179,7 +180,7 @@ class BasePress:
         ...     # Forward pass with compression applied
         ...     outputs = model(input_ids, past_key_values=cache)
         """
-        if not isinstance(model, SUPPORTED_MODELS):
+        if not isinstance(model, SUPPORTED_MODELS) and not is_llada2_model(model):
             logger.warning(f"Model {type(model)} not tested, supported models: {SUPPORTED_MODELS}")
 
         if isinstance(model, Gemma3ForConditionalGeneration):
@@ -188,13 +189,14 @@ class BasePress:
         self.post_init_from_model(model)
         hooks = []
         try:
-            language_model = model.model.language_model if hasattr(model.model, "language_model") else model.model
-            for layer in language_model.layers:
-                if isinstance(model, Gemma3ForConditionalGeneration) and layer.self_attn.is_sliding:
+            language_model = get_language_model(model)
+            for module in get_attention_modules(model):
+                if isinstance(model, Gemma3ForConditionalGeneration) and module.is_sliding:
                     # Skip layers with sliding window attention, only for Gemma3
                     continue
-                layer.self_attn.rotary_emb = language_model.rotary_emb
-                hooks.append(layer.self_attn.register_forward_hook(self.forward_hook, with_kwargs=True))
+                if hasattr(language_model, "rotary_emb"):
+                    module.rotary_emb = language_model.rotary_emb
+                hooks.append(module.register_forward_hook(self.forward_hook, with_kwargs=True))
             yield
         finally:
             for forward_hook in hooks:

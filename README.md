@@ -54,6 +54,26 @@ answer = pipe(context, question=question, press=press)["answer"]
 
 In the snippet above, the compression is only applied on the context tokens so that you can evaluate the compression for different questions. Check the [Wikipedia notebook demo](notebooks/wikipedia_demo.ipynb) for a more detailed example (also available on Colab [here](https://colab.research.google.com/drive/1JNvaTKuuAHrl49dYB9-mdEH_y52Ib-NP)).
 
+### LLaDA2.0-mini
+
+`kvpress` includes experimental support for `LLaDA2.0-mini` models with `model_type="llada2_moe"`.
+The pipeline uses cached block-diffusion generation rather than autoregressive decoding, with block length `32`, `32` denoising steps, and threshold `0.95`.
+For v1, `SnapKVPress`, `PyramidKVPress`, and `KVzipPress` are the validated presses.
+
+```python
+from transformers import pipeline
+from kvpress import PyramidKVPress
+
+pipe = pipeline(
+    "kv-press-text-generation",
+    model="../LLaDA2.0-mini",
+    trust_remote_code=True,
+    device_map="auto",
+)
+press = PyramidKVPress(compression_ratio=0.5, window_size=32)
+answer = pipe(context, question=question, press=press, max_new_tokens=128)["answer"]
+```
+
 <details><summary>
 Decoding Compression
 </summary>
@@ -201,6 +221,7 @@ If you use KVPress in your research, please cite our paper:
 </summary>
 
 Some presses depend on the model architecture (_e.g._ `ExpectedAttentionPress` or `SnapKVPress`) hence they might not work with all models. We tested support for `LlamaForCausalLM`, `MistralForCausalLM`, `Phi3ForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM`, and `Gemma3ForCausalLM` but many other models might be supported out of the box because their implementation is often similar in transformers.
+Experimental `LLaDA2.0-mini` support is available for block-diffusion generation with `SnapKVPress`, `PyramidKVPress`, and `KVzipPress`.
 </details>
 
 <details><summary> 

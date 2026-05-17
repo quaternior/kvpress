@@ -19,6 +19,12 @@ If you want, you can override the settings via command line, for instance:
 python evaluate.py --dataset loogle --data_dir shortdep_qa --model meta-llama/Meta-Llama-3.1-8B-Instruct --press_name expected_attention --compression_ratio 0.5
 ```
 
+For the experimental `LLaDA2.0-mini` path, use a `llada2_moe` checkpoint and one of the validated presses:
+
+```bash
+python evaluate.py --dataset longbench --data_dir qasper --model ../LLaDA2.0-mini --press_name pyramidkv --compression_ratio 0.5
+```
+
 or pass a custom configuration file:
 
 ```bash

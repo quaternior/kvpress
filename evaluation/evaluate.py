@@ -4,7 +4,9 @@
 import json
 import logging
 import random
+import shlex
 import sys
+import types
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -16,9 +18,8 @@ import yaml
 from benchmarks.needle_in_haystack.utils import insert_needle_in_haystack
 from datasets import load_dataset
 from evaluate_registry import DATASET_REGISTRY, PRESS_REGISTRY, SCORER_REGISTRY
-from fire import Fire
 from tqdm import tqdm
-from transformers import FineGrainedFP8Config, Pipeline, pipeline
+from transformers import AutoConfig, FineGrainedFP8Config, Pipeline, pipeline
 
 from kvpress import (
     ComposedPress,
@@ -30,6 +31,7 @@ from kvpress import (
     ScorerPress,
     ThinKPress,
 )
+from kvpress.llada import is_llada2_model
 
 logger = logging.getLogger(__name__)
 
@@ -353,12 +355,17 @@ class EvaluationRunner:
             logger.info(f"No device specified, auto-detected device: {device}")
 
         model_kwargs = self.config.model_kwargs or {}
+        model_kwargs = {key: value for key, value in model_kwargs.items() if value is not None}
+        model_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
+        is_llada = is_llada2_model(model_config)
 
         if self.config.fp8:
             model_kwargs["quantization_config"] = FineGrainedFP8Config()
             logger.info("FP8 quantization enabled.")
 
-        if isinstance(self.press, ObservedAttentionPress):
+        if is_llada:
+            logger.info("LLaDA2 model detected, using the cached block-diffusion kvpress pipeline path.")
+        elif isinstance(self.press, ObservedAttentionPress):
             model_kwargs["attn_implementation"] = "eager"
             logger.info("ObservedAttentionPress detected, setting attn_implementation to 'eager'.")
         else:
@@ -556,4 +563,10 @@ class CliEntryPoint:
 
 
 if __name__ == "__main__":
+    if "pipes" not in sys.modules:
+        pipes_module = types.ModuleType("pipes")
+        pipes_module.quote = shlex.quote
+        sys.modules["pipes"] = pipes_module
+    from fire import Fire
+
     Fire(CliEntryPoint)

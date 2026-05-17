@@ -3,6 +3,7 @@
 
 
 from kvpress.attention_patch import patch_attention_functions
+from kvpress.llada import LLaDA2KVPressCache
 from kvpress.pipeline import KVPressTextGenerationPipeline
 from kvpress.presses.adakv_press import AdaKVPress
 from kvpress.presses.base_press import SUPPORTED_MODELS, BasePress
@@ -87,4 +88,5 @@ __all__ = [
     "DMSPress",
     "FastKVzipPress",
     "KVComposePress",
+    "LLaDA2KVPressCache",
 ]

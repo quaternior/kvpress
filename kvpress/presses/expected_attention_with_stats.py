@@ -3,11 +3,13 @@
 
 import importlib
 import os
+import shlex
+import sys
+import types
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Optional
 
-import fire
 import torch
 from datasets import load_dataset
 from huggingface_hub import PyTorchModelHubMixin, get_collection
@@ -286,4 +288,10 @@ def main(
 
 
 if __name__ == "__main__":
+    if "pipes" not in sys.modules:
+        pipes_module = types.ModuleType("pipes")
+        pipes_module.quote = shlex.quote
+        sys.modules["pipes"] = pipes_module
+    import fire
+
     fire.Fire(main)

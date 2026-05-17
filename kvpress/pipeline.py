@@ -11,6 +11,15 @@ from transformers import AutoModelForCausalLM, Cache, DynamicCache, Pipeline, Qu
 from transformers.pipelines import PIPELINE_REGISTRY
 from transformers.pipelines.base import GenericTensor
 
+from kvpress.llada import (
+    LLADA2_BLOCK_LENGTH,
+    LLaDA2KVPressCache,
+    get_model_input_device,
+    install_llada2_attention_patch,
+    is_llada2_model,
+    llada2_generate_answer,
+    llada2_prefill_context,
+)
 from kvpress.presses.base_press import BasePress
 from kvpress.presses.decoding_press import DecodingPress
 from kvpress.presses.dms_press import DMSPress
@@ -203,7 +212,11 @@ class KVPressTextGenerationPipeline(Pipeline):
                 "DecodingPress is not compatible with multiple questions. Please specify a single question."
             )
 
-        context_ids = input_tensors["context_ids"].to(self.model.device)
+        if is_llada2_model(self.model):
+            return self._forward_llada2(input_tensors, max_new_tokens=max_new_tokens, press=press, cache=cache)
+
+        input_device = get_model_input_device(self.model)
+        context_ids = input_tensors["context_ids"].to(input_device)
         context_length = context_ids.shape[1]
 
         # Prefilling using the press on the context
@@ -243,6 +256,51 @@ class KVPressTextGenerationPipeline(Pipeline):
                 self._remove_answer_from_cache(cache, cache_seq_lengths)
 
                 answers.append(answer)
+        return answers
+
+    def _forward_llada2(
+        self,
+        input_tensors: dict[str, GenericTensor],
+        max_new_tokens: int = 50,
+        press: Optional[BasePress] = None,
+        cache: Optional[Cache] = None,
+    ):
+        if isinstance(press, (DecodingPress, PrefillDecodingPress)):
+            raise ValueError("LLaDA2.0-mini is only supported with prefilling presses.")
+
+        install_llada2_attention_patch(self.model)
+        input_device = get_model_input_device(self.model)
+        context_ids = input_tensors["context_ids"].to(input_device)
+        context_length = context_ids.shape[1]
+        prefill_length = (context_length // LLADA2_BLOCK_LENGTH) * LLADA2_BLOCK_LENGTH
+        prefill_ids = context_ids[:, :prefill_length]
+        prompt_tail_ids = context_ids[:, prefill_length:]
+
+        if cache is None:
+            cache = LLaDA2KVPressCache(num_hidden_layers=self.model.config.num_hidden_layers)
+        elif not isinstance(cache, LLaDA2KVPressCache):
+            raise ValueError("LLaDA2.0-mini requires an LLaDA2KVPressCache cache instance.")
+
+        perform_prefill_compression = press is not None and prefill_length > 0
+        with press(self.model) if perform_prefill_compression else contextlib.nullcontext():
+            llada2_prefill_context(self.model, prefill_ids, cache)
+            logger.debug(f"Context Length: {context_length}")
+            logger.debug(f"LLaDA Prefill Length: {prefill_length}")
+            logger.debug(f"Compressed Context Length: {cache.get_seq_length()}")
+
+        answers = []
+        for question_ids in input_tensors["questions_ids"]:
+            question_ids = question_ids.to(input_device)
+            question_prompt_tail_ids = torch.cat([prompt_tail_ids, question_ids], dim=1)
+            answer = llada2_generate_answer(
+                model=self.model,
+                tokenizer=self.tokenizer,
+                prompt_tail_ids=question_prompt_tail_ids,
+                cache=cache.clone(),
+                base_position=prefill_length,
+                max_new_tokens=max_new_tokens,
+            )
+            answers.append(answer)
         return answers
 
     def _remove_answer_from_cache(self, cache: Cache, cache_seq_lengths: list[int]):

@@ -11,10 +11,17 @@ from typing import Generator, List
 import torch
 from torch import nn
 from transformers import AutoTokenizer, Gemma3PreTrainedModel, PreTrainedModel, PreTrainedTokenizer, QuantizedCache
-from transformers.models.llama.modeling_llama import rotate_half
 
+from kvpress.llada import get_model_input_device, is_llada2_model, llada2_forward_with_cache
 from kvpress.presses.base_press import SUPPORTED_MODELS, BasePress
-from kvpress.utils import extract_keys_and_values, get_prerope_query_states
+from kvpress.utils import (
+    apply_rotary_to_query_states,
+    extract_keys_and_values,
+    get_attention_modules,
+    get_cache_layer,
+    get_language_model,
+    get_prerope_query_states,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,14 +91,14 @@ class KVzipPress(BasePress):
         1. First yield: allows initial prefilling with context
         2. After yield: performs KVzip scoring and compression using context reconstruction
         """
-        if not isinstance(model, SUPPORTED_MODELS):
+        if not isinstance(model, SUPPORTED_MODELS) and not is_llada2_model(model):
             logger.warning(f"Model {type(model)} not tested, supported models: {SUPPORTED_MODELS}")
 
         if isinstance(model, Gemma3PreTrainedModel):
             raise ValueError("KVzipPress is not supported for Gemma3ForCausalLM")
 
         # Store model reference for later use
-        tokenizer = AutoTokenizer.from_pretrained(model.config.name_or_path)
+        tokenizer = AutoTokenizer.from_pretrained(model.config.name_or_path, trust_remote_code=True)
 
         # Get suffix_ids directly using tokenizer's chat template (do this once, not in hook)
         if tokenizer.chat_template is None:
@@ -115,29 +122,33 @@ class KVzipPress(BasePress):
         self._suffix_ids = tokenizer.encode(suffix_text, return_tensors="pt", add_special_tokens=False)
 
         # Register hook to store the pointer for past_key_values
-        original_forward = model.model.forward
+        language_model = get_language_model(model)
+        original_forward = language_model.forward
 
         def wrapped_forward(model_self, *args, **kwargs):
-            self._context_ids = kwargs["input_ids"]
-            self._cache = kwargs["past_key_values"]
+            del model_self
+            self._context_ids = kwargs["input_ids"] if "input_ids" in kwargs else args[0]
+            self._cache = kwargs.get("past_key_values", None)
             return original_forward(*args, **kwargs)
 
-        model.model.forward = MethodType(wrapped_forward, model.model)
+        language_model.forward = MethodType(wrapped_forward, language_model)
 
         hooks = []
         try:
             yield
-            model.model.forward = original_forward  # Restore original
+            language_model.forward = original_forward  # Restore original
 
             # After yield: KVzip scoring and compression phase
             if self.compression_ratio > 0 and self._context_ids is not None:
                 # Now register attention hooks for compression
-                for layer in model.model.layers:
-                    layer.self_attn.rotary_emb = model.model.rotary_emb
-                    hooks.append(layer.self_attn.register_forward_hook(self.forward_hook, with_kwargs=True))
+                for module in get_attention_modules(model):
+                    if hasattr(language_model, "rotary_emb"):
+                        module.rotary_emb = language_model.rotary_emb
+                    hooks.append(module.register_forward_hook(self.forward_hook, with_kwargs=True))
 
                 self._perform_kvzip_compression(model, tokenizer)
         finally:
+            language_model.forward = original_forward
             for hook in hooks:
                 hook.remove()
             self._reset_internal_parameters()
@@ -151,7 +162,7 @@ class KVzipPress(BasePress):
 
         hidden_states = kwargs["hidden_states"]
         cache = kwargs.get("past_key_values", None) or kwargs.get("past_key_value", None)
-        cache_layer = cache.layers[module.layer_idx]
+        cache_layer = get_cache_layer(cache, module.layer_idx)
 
         keys, values = extract_keys_and_values(cache, module.layer_idx)
 
@@ -187,11 +198,22 @@ class KVzipPress(BasePress):
         for prefill_ids, repeat_ids in chunked_context_pairs:
             self.end_idx = self.start_idx + prefill_ids.shape[1]
             # Pass the cache that was used in the initial forward pass
-            model(
-                input_ids=repeat_ids.to(model.device),
-                past_key_values=self._cache,
-                num_logits_to_keep=1,
-            )
+            if is_llada2_model(model):
+                repeat_ids = repeat_ids.to(get_model_input_device(model))
+                start_position = self._cache.get_seq_length()
+                position_ids = torch.arange(
+                    start_position,
+                    start_position + repeat_ids.shape[-1],
+                    device=repeat_ids.device,
+                ).unsqueeze(0)
+                llada2_forward_with_cache(model, repeat_ids, self._cache, position_ids)
+            else:
+                repeat_ids = repeat_ids.to(model.device)
+                model(
+                    input_ids=repeat_ids,
+                    past_key_values=self._cache,
+                    num_logits_to_keep=1,
+                )
             self.start_idx = self.end_idx
 
         # Perform final compression
@@ -305,8 +327,7 @@ class KVzipPress(BasePress):
         queries = get_prerope_query_states(module, hidden_states)
 
         # Apply RoPE
-        cos, sin = kwargs["position_embeddings"]
-        queries = (queries * cos.unsqueeze(1)) + (rotate_half(queries) * sin.unsqueeze(1))
+        queries = apply_rotary_to_query_states(queries, kwargs["position_embeddings"])
         queries = queries.view(bsz, num_heads_kv, num_key_value_groups, q_len, head_dim)
 
         # Subsample keys
@@ -371,11 +392,12 @@ class KVzipPress(BasePress):
                 n_tokens_per_layer = bsz * num_key_value_heads * ctx_len
                 n_pruned_layers = torch.bincount(pruned_indices // n_tokens_per_layer, minlength=n_layer).int()
 
-            for layer in model.model.layers:
-                module = layer.self_attn
+            for module in get_attention_modules(model):
                 layer_idx = int(module.layer_idx)
 
-                assert module.config._attn_implementation != "eager", "eager mode not supported"
+                assert (
+                    is_llada2_model(model) or module.config._attn_implementation != "eager"
+                ), "eager mode not supported"
 
                 scores = self.score_val[layer_idx]
 
