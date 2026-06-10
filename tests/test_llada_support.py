@@ -6,7 +6,13 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from kvpress.llada import LLaDA2KVPressCache, build_llada2_block_attention_mask, ensure_llada2_rope_compat
+from kvpress.llada import (
+    LLaDA2KVPressCache,
+    build_llada2_block_attention_mask,
+    build_llada2_cached_block_attention_mask,
+    ensure_llada2_rope_compat,
+)
+from kvpress.presses.kvzip_press import KVzipPress
 from kvpress.utils import (
     apply_rotary_to_query_states,
     get_attention_modules,
@@ -25,6 +31,51 @@ def test_llada2_block_attention_mask_is_block_causal():
     assert torch.isfinite(mask[0, 0, 2, 3])
     assert torch.isneginf(mask[0, 0, 2, 4])
     assert torch.isfinite(mask[0, 0, 4, 0])
+
+
+def test_llada2_cached_block_attention_mask_uses_absolute_positions():
+    query_positions = torch.tensor([4, 5, 6, 7])
+    key_positions = torch.arange(8)
+    mask = build_llada2_cached_block_attention_mask(
+        query_positions,
+        key_positions,
+        block_length=2,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+
+    assert mask.shape == (1, 1, 4, 8)
+    assert torch.isfinite(mask[0, 0, 0, 5])
+    assert torch.isneginf(mask[0, 0, 0, 6])
+    assert torch.isfinite(mask[0, 0, 2, 4])
+    assert torch.isfinite(mask[0, 0, 2, 7])
+
+
+def test_kvzip_llada2_block_scoring_mask_allows_same_block_and_masks_future_blocks():
+    press = KVzipPress(llada2_block_length=2)
+    attn_weights = torch.zeros(1, 1, 1, 5, 8)
+    position_ids = torch.arange(4, 9).unsqueeze(0)
+
+    press._mask_block_causal(attn_weights, position_ids, window_size=5)
+    repeat_window = attn_weights[0, 0, 0, :, -5:]
+    mask_value = torch.finfo(attn_weights.dtype).min
+
+    assert repeat_window[0, 1].item() == 0.0
+    assert repeat_window[0, 2].item() == mask_value
+    assert repeat_window[2, 0].item() == 0.0
+    assert repeat_window[2, 3].item() == 0.0
+    assert repeat_window[2, 4].item() == mask_value
+
+
+def test_kvzip_llada2_block_scoring_mask_bl1_matches_causal_mask():
+    position_ids = torch.arange(5).unsqueeze(0)
+    block_attn = torch.zeros(1, 1, 1, 5, 5)
+    causal_attn = torch.zeros_like(block_attn)
+
+    KVzipPress(llada2_block_length=1)._mask_block_causal(block_attn, position_ids, window_size=5)
+    KVzipPress()._mask_causal(causal_attn, window_size=5)
+
+    assert torch.equal(block_attn, causal_attn)
 
 
 def test_llada2_rope_default_compat_is_registered():

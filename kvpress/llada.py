@@ -67,6 +67,8 @@ class LLaDA2KVPressCache:
         self.layers = [LLaDA2CacheLayer() for _ in range(num_hidden_layers or 0)]
         self.replace_position: Optional[tuple[int, int]] = None
         self.tail_positions: dict[int, Optional[tuple[int, int]]] = {}
+        self._kvpress_force_attention_mask = False
+        self._kvpress_block_length: Optional[int] = None
 
     def __len__(self) -> int:
         return len(self.layers)
@@ -125,6 +127,8 @@ class LLaDA2KVPressCache:
         cloned = LLaDA2KVPressCache()
         cloned.replace_position = self.replace_position
         cloned.tail_positions = dict(self.tail_positions)
+        cloned._kvpress_force_attention_mask = self._kvpress_force_attention_mask
+        cloned._kvpress_block_length = self._kvpress_block_length
         cloned.layers = [
             LLaDA2CacheLayer(
                 keys=None if layer.keys is None else layer.keys.clone(),
@@ -150,6 +154,19 @@ def build_llada2_block_attention_mask(
         .unsqueeze(0)
     )
     return mask.log().to(dtype)
+
+
+def build_llada2_cached_block_attention_mask(
+    query_positions: torch.Tensor,
+    key_positions: torch.Tensor,
+    block_length: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    query_blocks = query_positions.to(device=device) // block_length
+    key_blocks = key_positions.to(device=device) // block_length
+    mask = key_blocks.unsqueeze(0) <= query_blocks.unsqueeze(1)
+    return mask.unsqueeze(0).unsqueeze(0).to(dtype).log()
 
 
 def get_model_input_device(model) -> torch.device:
@@ -287,7 +304,20 @@ def install_llada2_attention_patch(model):
             replace_position=past_key_value.replace_position,
         )
         use_prefill_mask = layer_was_empty and past_key_value.replace_position is None
-        if not use_prefill_mask:
+        force_attention_mask = bool(getattr(past_key_value, "_kvpress_force_attention_mask", False))
+        block_length = getattr(past_key_value, "_kvpress_block_length", None)
+        if force_attention_mask and block_length is not None:
+            if position_ids is None:
+                raise ValueError("LLaDA2 KVPress block attention requires position_ids.")
+            key_positions = torch.arange(key_states.shape[-2], device=key_states.device)
+            attention_mask = build_llada2_cached_block_attention_mask(
+                position_ids.reshape(-1),
+                key_positions,
+                block_length,
+                key_states.device,
+                query_states.dtype,
+            )
+        elif not use_prefill_mask:
             attention_mask = None
         attention_mask = _apply_masked_key_attention_mask(self, query_states, key_states, attention_mask)
 
@@ -319,6 +349,10 @@ def llada2_forward_with_cache(
     replace_position: Optional[tuple[int, int]] = None,
     block_length: int = LLADA2_BLOCK_LENGTH,
 ):
+    old_force_attention_mask = cache._kvpress_force_attention_mask
+    old_block_length = cache._kvpress_block_length
+    cache._kvpress_force_attention_mask = True
+    cache._kvpress_block_length = block_length
     cache.set_forward_context(replace_position=replace_position)
     attention_mask = build_llada2_block_attention_mask(
         tokens.shape[-1],
@@ -326,13 +360,17 @@ def llada2_forward_with_cache(
         tokens.device,
         next(model.parameters()).dtype,
     )
-    return model(
-        input_ids=tokens.contiguous(),
-        attention_mask=attention_mask,
-        position_ids=position_ids.contiguous(),
-        past_key_values=cache,
-        use_cache=True,
-    )
+    try:
+        return model(
+            input_ids=tokens.contiguous(),
+            attention_mask=attention_mask,
+            position_ids=position_ids.contiguous(),
+            past_key_values=cache,
+            use_cache=True,
+        )
+    finally:
+        cache._kvpress_force_attention_mask = old_force_attention_mask
+        cache._kvpress_block_length = old_block_length
 
 
 def llada2_prefill_context(

@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from transformers import AutoTokenizer, Gemma3PreTrainedModel, PreTrainedModel, PreTrainedTokenizer, QuantizedCache
 
-from kvpress.llada import get_model_input_device, is_llada2_model, llada2_forward_with_cache
+from kvpress.llada import LLADA2_BLOCK_LENGTH, get_model_input_device, is_llada2_model, llada2_forward_with_cache
 from kvpress.presses.base_press import SUPPORTED_MODELS, BasePress
 from kvpress.utils import (
     apply_rotary_to_query_states,
@@ -52,12 +52,15 @@ class KVzipPress(BasePress):
         Number of initial tokens to preserve as attention sinks.
     kvzip_plus_normalization: bool, default=False
         Whether to enable KVzip+ normalization.
+    llada2_block_length : int, default=32
+        Block length used for LLaDA2 block-causal repeat scoring.
     """
 
     compression_ratio: float = 0.0
     layerwise: bool = False
     n_sink: int = 4
     kvzip_plus_normalization: bool = False
+    llada2_block_length: int = LLADA2_BLOCK_LENGTH
 
     def __post_init__(self):
         assert 0 <= self.compression_ratio < 1, "Compression ratio must be between 0 and 1"
@@ -206,7 +209,13 @@ class KVzipPress(BasePress):
                     start_position + repeat_ids.shape[-1],
                     device=repeat_ids.device,
                 ).unsqueeze(0)
-                llada2_forward_with_cache(model, repeat_ids, self._cache, position_ids)
+                llada2_forward_with_cache(
+                    model,
+                    repeat_ids,
+                    self._cache,
+                    position_ids,
+                    block_length=self.llada2_block_length,
+                )
             else:
                 repeat_ids = repeat_ids.to(model.device)
                 model(
@@ -302,6 +311,25 @@ class KVzipPress(BasePress):
         self.causal_mask_score = self.causal_mask_score.to(attn_weights.device)
         attn_weights[..., -window_size:, -window_size:] += self.causal_mask_score
 
+    def _mask_block_causal(
+        self,
+        attn_weights: torch.Tensor,
+        position_ids: torch.Tensor,
+        window_size: int,
+    ):
+        """
+        Apply LLaDA-style block-causal masking over the repeat window.
+        """
+        if position_ids is None:
+            raise ValueError("LLaDA2 KVzip block-causal scoring requires position_ids.")
+        positions = position_ids.reshape(-1)[-window_size:].to(attn_weights.device)
+        query_blocks = positions // self.llada2_block_length
+        key_blocks = positions // self.llada2_block_length
+        allowed = key_blocks.unsqueeze(0) <= query_blocks.unsqueeze(1)
+        mask = torch.zeros((window_size, window_size), dtype=attn_weights.dtype, device=attn_weights.device)
+        mask.masked_fill_(~allowed, torch.finfo(attn_weights.dtype).min)
+        attn_weights[..., -window_size:, -window_size:] += mask[None, None, None, :, :]
+
     def score_kvzip(
         self,
         module: nn.Module,
@@ -345,7 +373,10 @@ class KVzipPress(BasePress):
 
         # Compute attention
         attn_weights = torch.matmul(queries, keys_subsampled) / math.sqrt(head_dim)
-        self._mask_causal(attn_weights, q_len)
+        if is_llada2_model(module):
+            self._mask_block_causal(attn_weights, kwargs.get("position_ids"), q_len)
+        else:
+            self._mask_causal(attn_weights, q_len)
         attn_weights = nn.functional.softmax(attn_weights, dim=-1)
 
         if self.kvzip_plus_normalization:
